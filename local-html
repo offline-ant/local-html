@@ -1,0 +1,910 @@
+#!/usr/bin/env node
+/**
+   local-html - Use HTML/JS/CSS to build a GUI for your local files.
+   use with node local-html ./your.html
+   OR via adding #!/usr/bin/env local-html to a HTML file
+   MIT / CC0 – 2025 – R.A. Sol
+*/
+
+const { execSync, spawn } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const ARGS = process.argv.slice(2);
+const net = require("net");
+
+function startSocks5(handler) {
+  if (typeof handler !== "function") {
+    throw new TypeError("startSocks5(handler) requires a function");
+  }
+
+  const server = net.createServer((socket) => {
+    socket.setTimeout(20_000);
+    let buf = Buffer.alloc(0);
+    let mode = "UNDECIDED"; // "HTTP" | "SOCKS5"
+
+    socket.on("data", async (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+
+      if (mode === "UNDECIDED" && buf.length > 0) {
+        mode = buf[0] === 0x05 ? "SOCKS5" : "HTTP";
+      }
+
+      try {
+        if (mode === "HTTP") {
+          const done = await handleHttp(socket, buf, handler);
+          if (!done) return; // wait for more data
+          buf = Buffer.alloc(0);
+        } else {
+          const done = await handleSocks5(socket, buf, handler);
+          if (!done) return; // wait for more data
+          buf = Buffer.alloc(0);
+        }
+      } catch {
+        safeEnd(socket);
+      }
+    });
+
+    socket.on("timeout", () => safeEnd(socket));
+    socket.on("error", () => safeEnd(socket));
+  });
+
+  server.listen(10641, "127.0.0.1");
+  return server;
+}
+
+/* ---------------- HTTP path ---------------- */
+async function handleHttp(socket, buf, handler) {
+  const headerEnd = buf.indexOf(Buffer.from("\r\n\r\n"));
+  if (headerEnd === -1) return false;
+
+  const rawHeaders = buf.slice(0, headerEnd).toString("utf8");
+  const lines = rawHeaders.split("\r\n");
+  const requestLine = lines.shift() || "";
+  const [method = "", target = "", version = ""] = requestLine.split(" ");
+
+  // Parse headers (lowercased keys)
+  const headers = {};
+  for (const line of lines) {
+    const i = line.indexOf(":");
+    if (i > -1) headers[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+  }
+
+  // Gather body by Content-Length (simple + predictable)
+  const contentLength = parseInt(headers["content-length"] || "0", 10);
+  const bodyStart = headerEnd + 4;
+  if (buf.length < bodyStart + contentLength) return false; // wait for more bytes
+  const body = buf.slice(bodyStart, bodyStart + contentLength).toString("utf8");
+
+  // Build full URL
+  const url = /^https?:\/\//i.test(target)
+    ? target
+    : `http://${headers["host"] || "localhost"}${target.startsWith("/") ? "" : "/"}${target || ""}`;
+
+  // Call your handler
+  const result = await runHandler(handler, {
+    method,
+    url,
+    headers,
+    data: body,
+  });
+
+  // Reply
+  socket.write(httpResponse(result.code, String(result.body ?? "")));
+  safeEnd(socket);
+  return true;
+}
+
+/* ---------------- SOCKS5 path ---------------- */
+async function handleSocks5(socket, buf, handler) {
+  // Greeting
+  if (buf.length < 2) return false;
+  const ver = buf[0], nmethods = buf[1];
+  if (ver !== 0x05) return endSocksError(socket);
+  if (buf.length < 2 + nmethods) return false;
+
+  const methods = buf.slice(2, 2 + nmethods);
+  const noAuthOK = methods.includes(0x00);
+  socket.write(Buffer.from([0x05, noAuthOK ? 0x00 : 0xff]));
+  if (!noAuthOK) return endSocksError(socket);
+
+  let off = 2 + nmethods;
+
+  // Request
+  if (buf.length < off + 4) return false;
+  const ver2 = buf[off + 0], cmd = buf[off + 1], rsv = buf[off + 2], atyp = buf[off + 3];
+  if (ver2 !== 0x05 || rsv !== 0x00) return endSocksError(socket);
+  off += 4;
+
+  let host;
+  if (atyp === 0x01) { // IPv4
+    if (buf.length < off + 4) return false;
+    host = `${buf[off++]}.${buf[off++]}.${buf[off++]}.${buf[off++]}`;
+  } else if (atyp === 0x03) { // DOMAIN
+    if (buf.length < off + 1) return false;
+    const len = buf[off++];
+    if (buf.length < off + len) return false;
+    host = buf.slice(off, off + len).toString("utf8");
+    off += len;
+  } else if (atyp === 0x04) { // IPv6
+    if (buf.length < off + 16) return false;
+    const parts = [];
+    for (let i = 0; i < 16; i += 2) parts.push(buf.readUInt16BE(off + i).toString(16));
+    host = parts.join(":");
+    off += 16;
+  } else {
+    return endSocksError(socket);
+  }
+
+  if (buf.length < off + 2) return false;
+  const port = buf.readUInt16BE(off); off += 2;
+
+  if (cmd !== 0x01) { // only CONNECT
+    // general failure
+    socket.write(Buffer.from([0x05, 0x01, 0x00, 0x01, 0,0,0,0, 0,0]));
+    return safeEnd(socket);
+  }
+
+  // Success (pretend tunnel established)
+  socket.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 0,0,0,0, 0,0]));
+
+  // Call your handler with a synthesized request
+  const url = `http://${host}:${port}/`;
+  const result = await runHandler(handler, {
+    method: "CONNECT",
+    url,
+    headers: {},
+    data: "", // SOCKS has no HTTP payload
+  });
+
+  // Send simple HTTP response inside the tunnel, then close
+  socket.write(httpResponse(result.code, String(result.body ?? "")));
+  safeEnd(socket);
+  return true;
+}
+
+/* ---------------- helpers ---------------- */
+async function runHandler(handler, req) {
+  try {
+    const out = await Promise.resolve(handler(req));
+    return {
+      code: Number(out?.code) || 200,
+      body: out?.body ?? "",
+    };
+  } catch (e) {
+    return {
+      code: 500,
+      body: `<!doctype html><meta charset="utf-8"><title>Error</title><h1>Error</h1><pre>${escapeHtml(
+        e?.message || String(e)
+      )}</pre>`,
+    };
+  }
+}
+
+function httpResponse(code, body) {
+  const status = {
+    200: "OK", 201: "Created", 204: "No Content",
+    301: "Moved Permanently", 302: "Found",
+    400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
+    500: "Internal Server Error", 502: "Bad Gateway", 503: "Service Unavailable",
+  }[code] || "OK";
+
+  const bodyBuf = Buffer.from(body);
+  const head = [
+    `HTTP/1.1 ${code} ${status}`,
+    "Content-Type: text/html; charset=utf-8",
+    `Content-Length: ${bodyBuf.length}`,
+    'Access-Control-Allow-Origin: *' ,
+    "Connection: close",
+    "", ""
+  ].join("\r\n");
+
+  return Buffer.concat([Buffer.from(head), bodyBuf]);
+}
+
+function escapeHtml(s) {
+  return String(s)
+    .replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+}
+
+function endSocksError(socket) {
+  try { socket.write(Buffer.from([0x05, 0x01, 0x00, 0x01, 0,0,0,0, 0,0])); } catch {}
+  safeEnd(socket);
+  return true;
+}
+
+function safeEnd(socket) {
+  try { socket.end(); } catch {}
+  try { socket.destroy(); } catch {}
+}
+
+
+
+
+// --- validate & resolve target file, then cd into its dir ---
+function enterTargetDirOrDie(arg) {
+  if (!arg) {
+    console.error('Usage: local-html <file.html|file.localhtml>');
+    process.exit(1);
+  }
+
+  // Resolve to absolute path and follow symlinks
+  const resolved = fs.realpathSync(path.resolve(arg));
+
+  // Basic existence/type checks
+  let stat;
+  try {
+    stat = fs.statSync(resolved);
+  } catch (e) {
+    console.error(`Error: "${arg}" does not exist.`);
+    process.exit(1);
+  }
+  if (!stat.isFile()) {
+    console.error(`Error: "${arg}" is not a file.`);
+    process.exit(1);
+  }
+
+  // Extension check
+  const ext = path.extname(resolved).toLowerCase();
+  if (ext !== '.html' && ext !== '.localhtml') {
+    console.error('Error: first argument must end with .html or .localhtml');
+    process.exit(1);
+  }
+
+  const dir = path.dirname(resolved);
+  const fileName = path.basename(resolved);
+
+  // Change into the containing directory
+  process.chdir(dir);
+
+    fs.read
+
+  return fileName; // keep just the filename for later use within this dir
+}
+
+const targetFileName = enterTargetDirOrDie(ARGS[0]);
+
+/* ---------------- Platform helpers ---------------- */
+
+const isWin = process.platform === 'win32';
+const isMac = process.platform === 'darwin';
+const isLinux = process.platform === 'linux';
+
+function which(cmd) {
+  try {
+    const out = execSync(isWin ? `where ${cmd}` : `command -v ${cmd}`, { stdio: ['ignore', 'pipe', 'ignore'] }).toString().split(/\r?\n/)[0].trim();
+    return out || null;
+  } catch { return null; }
+}
+
+function exists(p) { try { return fs.existsSync(p); } catch { return false; } }
+
+/* ---------------- Detect default browser ---------------- */
+
+function detectDefaultBrowser() {
+  try {
+    if (isLinux) {
+      // Prefer xdg-settings if available
+      let desktop = '';
+      try {
+        desktop = execSync('xdg-settings get default-web-browser', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
+      } catch {
+        // Fallback to xdg-mime
+        try {
+          desktop = execSync('xdg-mime query default x-scheme-handler/http', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
+        } catch {}
+      }
+      const d = desktop.toLowerCase();
+      if (d.includes('chrome') || d.includes('chromium')) return 'chrome';
+      if (d.includes('firefox')) return 'firefox';
+    }
+
+    if (isMac) {
+      // AppleScript: path to default web browser
+      const bundleId = execSync(`osascript -e 'id of app (path to default web browser)'`, { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim().toLowerCase();
+      if (bundleId.includes('google.chrome')) return 'chrome';
+      if (bundleId.includes('mozilla.firefox')) return 'firefox';
+      // Fallback: app path check
+      const appPath = execSync(`osascript -e 'POSIX path of (path to default web browser)'`, { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim().toLowerCase();
+      if (appPath.includes('google chrome')) return 'chrome';
+      if (appPath.includes('firefox')) return 'firefox';
+    }
+
+    if (isWin) {
+      // Check UserChoice ProgId for HTTP
+      const regOut = execSync(
+        `reg query "HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\http\\UserChoice" /v ProgId`,
+        { stdio: ['ignore', 'pipe', 'ignore'] }
+      ).toString();
+      if (/ChromeHTML/i.test(regOut)) return 'chrome';
+      if (/FirefoxURL/i.test(regOut)) return 'firefox';
+    }
+  } catch {
+    // ignore and fall through
+  }
+  return null;
+}
+
+/* ---------------- Find browser executables ---------------- */
+
+function findChrome() {
+  // Try PATH names
+  const candidates = [
+    which('google-chrome'),
+    which('google-chrome-stable'),
+    which('chromium'),
+    which('chromium-browser'),
+    which('chrome'),
+  ].filter(Boolean);
+
+  if (isMac) {
+    candidates.push('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
+    candidates.push('/Applications/Chromium.app/Contents/MacOS/Chromium');
+  }
+  if (isWin) {
+    const programFiles = process.env['PROGRAMFILES'] || 'C:\\Program Files';
+    const programFilesx86 = process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)';
+    candidates.push(
+      path.join(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(programFilesx86, 'Google', 'Chrome', 'Application', 'chrome.exe')
+    );
+  }
+  return candidates.find(exists) || null;
+}
+
+function findFirefox() {
+  const candidates = [
+    which('firefox'),
+  ].filter(Boolean);
+
+  if (isMac) {
+    candidates.push('/Applications/Firefox.app/Contents/MacOS/firefox');
+  }
+  if (isWin) {
+    const programFiles = process.env['PROGRAMFILES'] || 'C:\\Program Files';
+    const programFilesx86 = process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)';
+    candidates.push(
+      path.join(programFiles, 'Mozilla Firefox', 'firefox.exe'),
+      path.join(programFilesx86, 'Mozilla Firefox', 'firefox.exe')
+    );
+  }
+  return candidates.find(exists) || null;
+}
+
+/* ---------------- Launchers ---------------- */
+
+/* ---------------- Launchers ---------------- */
+
+const http = require('http');
+
+function mkTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`));
+}
+
+// Keep info about the session we launched
+let chromeSession = null;
+let firefoxSession = null;
+
+let browserProcess = null;
+
+function launchChrome(url) {
+  const chrome = findChrome();
+  if (!chrome) {
+    console.error('Chrome/Chromium executable not found.');
+    process.exit(3);
+  }
+  const userDataDir = mkTempDir('chrome-profile');
+  const args = [
+    `--user-data-dir=${userDataDir}`,
+    '--incognito',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-extensions',
+    '--disable-sync',
+    // let Chrome pick a free DevTools port and write it to DevToolsActivePort
+    '--remote-debugging-port=0',
+    `--proxy-server=socks5://localhost:10641`,
+      url
+  ];
+  const child = spawn(chrome, args, { stdio: 'ignore', detached: true });
+  browserProcess = child;
+  chromeSession = { userDataDir };
+}
+
+function readChromeDevToolsPort(userDataDir) {
+  // Chrome writes "<port>\n<browser WS path>" to this file
+  const portFile = path.join(userDataDir, 'DevToolsActivePort');
+  const txt = fs.readFileSync(portFile, 'utf8');
+  const port = parseInt(txt.split('\n')[0], 10);
+  if (!Number.isFinite(port)) throw new Error('Could not read DevTools port.');
+  return port;
+}
+
+function openNewTabChrome(url) {
+  if (!chromeSession) throw new Error('Chrome session not available.');
+  const port = readChromeDevToolsPort(chromeSession.userDataDir);
+  // Hitting /json/new?URL opens a new tab with that URL
+  return new Promise((resolve, reject) => {
+    const req = http.get(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(url)}`, (res) => {
+      // Consume response; success if 200
+      res.on('data', () => {});
+      res.on('end', () => {
+        if (res.statusCode === 200) resolve();
+        else reject(new Error(`Chrome DevTools returned ${res.statusCode}`));
+      });
+    });
+    req.on('error', reject);
+  });
+}
+
+function writeFirefoxProxyPrefs(profileDir) {
+  let host = "localhost", port = "10641";
+  const userJs = `
+user_pref("network.proxy.type", 1);
+user_pref("network.proxy.socks", "${host}");
+user_pref("network.proxy.socks_port", ${port});
+user_pref("network.proxy.socks_version", 5);
+user_pref("network.proxy.socks_remote_dns", true);
+user_pref("network.proxy.http", "${host}");
+user_pref("network.proxy.http_port", ${port});
+user_pref("network.proxy.ssl", "${host}");
+user_pref("network.proxy.ssl_port", ${port});
+user_pref("network.proxy.ftp", "${host}");
+user_pref("network.proxy.ftp_port", ${port});
+user_pref("network.proxy.share_proxy_settings", true);
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
+  `.trimStart();
+  fs.writeFileSync(path.join(profileDir, 'user.js'), userJs, 'utf8');
+}
+
+function launchFirefox(url) {
+  const firefox = findFirefox();
+  if (!firefox) {
+    console.error('Firefox executable not found.');
+    process.exit(4);
+  }
+  const profileDir = mkTempDir('firefox-profile');
+  writeFirefoxProxyPrefs(profileDir);
+  const args = [
+    // IMPORTANT: omit -no-remote so this instance accepts remote commands
+    '-profile', profileDir,
+      url,
+  ];
+  const child = spawn(firefox, args, { stdio: 'ignore', detached: true });
+  browserProcess = child;
+
+  firefoxSession = { profileDir, firefoxPath: firefox };
+}
+
+function openNewTabFirefox(url) {
+  if (!firefoxSession) throw new Error('Firefox session not available.');
+    const args = [
+        '-profile', firefoxSession.profileDir,
+        '-new-tab', url
+    ];
+  const child = spawn(firefoxSession.firefoxPath, args, { stdio: 'ignore', detached: true });
+}
+
+/* Cross-browser helper */
+async function openNewTab(url) {
+  if (whichDefault === 'chrome') {
+    await openNewTabChrome(url);
+  } else if (whichDefault === 'firefox') {
+    openNewTabFirefox(url);
+  } else {
+    throw new Error('No supported running browser session to target.');
+  }
+}
+
+
+const whichDefault = detectDefaultBrowser();
+const readline = require('readline');
+
+if (!whichDefault) {
+    console.error('Could not determine default browser, or it is not Chrome/Firefox.');
+    process.exit(1);
+}
+
+const fsp = fs.promises;
+const crypto = require("crypto");
+
+// Domains and helpers
+const readDomain = "http://local-html/";
+const stagingDomain = "http://local-staging/";
+const newDomain = "http://local-new/";
+
+// Storage: newURLS[path][token] -> { body, acc, rej }
+const newURLS = Object.create(null);
+
+function generateUrlSafeToken(length = 32) {
+  return crypto
+    .randomBytes(length)
+    .toString("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+}
+
+function escapeHtml(s) {
+  return String(s)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+
+async function readLocalFileSmart(path) {
+  let data = await fsp.readFile(path, "utf8");
+  if (data.startsWith("#!")) {
+    const head = data.slice(0, 512);
+    const newline = head.indexOf("\n");
+    if (newline !== -1 && head.slice(0, newline).includes("local-html")) {
+      data = data.slice(newline + 1);
+    }
+  }
+  return data;
+}
+
+function urlHasTraversal(u) {
+  // crude but matches your old logic
+  return u.includes("/..");
+}
+
+function buildHttp(html, code = 200) {
+  return { code, body: String(html ?? "") };
+}
+
+function notAllowed(msg = "Forbidden") {
+  return buildHttp(`<!doctype html><h1>403</h1><p>${escapeHtml(msg)}</p>`, 403);
+}
+
+function badRequest(msg = "Bad Request") {
+  return buildHttp(`<!doctype html><h1>400</h1><p>${escapeHtml(msg)}</p>`, 400);
+}
+
+function serverError(msg) {
+  return buildHttp(
+    `<!doctype html><h1>500</h1><pre>${escapeHtml(msg || "Internal Error")}</pre>`,
+    500
+  );
+}
+
+// Single handler, new API
+startSocks5(async ({ method, url, headers, data }) => {
+  try {
+    // Basic guard
+    if (urlHasTraversal(url)) return notAllowed("Path traversal detected");
+
+    /* ------------------------ STAGING (GET) ------------------------ */
+    // Serves a diff viewer (staging.html)
+    if (method !== "POST" && url.startsWith(stagingDomain)) {
+      console.log("Received Staging (GET):", url);
+      return buildHttp(stagingHTML, 200);
+    }
+
+    /* ------------------------ NEW DOMAIN (GET) --------------------- */
+    // Diff viewer asks to read the staged new body:
+    // http://local-new/<path>?<token>
+    if (method !== "POST" && url.startsWith(newDomain)) {
+      console.log("Received from staging.html (GET):", url);
+      const [path,token]= url.slice(newDomain.length).split("?");
+
+      if (!newURLS[path] || !newURLS[path][token]) {
+        return badRequest("Unknown token or path");
+      }
+      return buildHttp(String(newURLS[path][token].body), 200);
+    }
+
+    /* ------------------------ READ DOMAIN (GET) -------------------- */
+    // Local read requests: http://local-html/<path>
+    if (method !== "POST" && url.startsWith(readDomain)) {
+      console.log("Received read request (GET):", url);
+      const rel = url.slice(readDomain.length);
+      const path = "./" + rel;
+      const data = await readLocalFileSmart(path);
+      return buildHttp(data, 200);
+    }
+
+    /* ------------------------ READ DOMAIN (POST) ------------------- */
+    // First POST: save candidate content and open diff UI
+    // POST to http://local-html/<path>
+    if (method === "POST" && url.startsWith(readDomain)) {
+      let rel = url.slice(readDomain.length);
+      console.log("Received POST to readDomain:", rel);
+
+      const token = generateUrlSafeToken();
+      if (!newURLS[rel]) newURLS[rel] = Object.create(null);
+
+      const result = await new Promise((acc, rej) => {
+        newURLS[rel][token] = { body: data, acc, rej };
+        openNewTab(stagingDomain + rel + "?" + token);
+      });
+
+      // If your staging flow resolves the promise, return its response.
+      // Otherwise, return an OK ack so the POSTer isn’t hanging forever.
+      if (result && typeof result.code === "number") return result;
+      return buildHttp("<h1>Staging started</h1>", 200);
+    }
+
+    /* ------------------------ STAGING (POST) ----------------------- */
+    // Approval/commit from the diff viewer:
+    // POST to http://local-write/<path>?<token> with body (final content)
+    if (method === "POST" && url.startsWith(stagingDomain)) {
+      const tail = url.slice(stagingDomain.length);
+      const qIndex = tail.indexOf("?");
+      const path = qIndex === -1 ? tail : tail.slice(0, qIndex);
+      const token = qIndex === -1 ? "" : tail.slice(qIndex + 1);
+
+        console.log("Staging POST:", path, url);
+
+      if (!newURLS[path] || !newURLS[path][token]) {
+          process.kill(-browserProcess.pid, 'SIGTERM');
+          console.log("Update cancled")
+          return process.exit(1);
+      }
+
+        const finalBody = newURLS[path][token].body; // use POST body as approved content
+        const fsPath = "./" + path;
+
+        await fsp.writeFile(fsPath, finalBody, "utf8");
+        // Resolve waiting promise (if any)
+        try {
+            newURLS[path][token].acc(buildHttp("<h1>Saved</h1>", 200));
+        } catch {}
+        // Cleanup token
+        delete newURLS[path][token];
+        process.kill(-browserProcess.pid, 'SIGTERM');
+        console.log("")
+        console.log("")
+        console.log("")
+        console.log("Update Accepted!")
+        console.log("")
+        console.log("")
+        console.log("")
+        process.exit();
+    }
+
+    /* ------------------------ OTHER ------------------------------- */
+    // Anything else -> 403
+    return buildHttp(
+      `<!doctype html><meta charset="utf-8"><title>Forbidden</title>
+       <h1>Forbidden</h1><p>You asked for: <code>${escapeHtml(url)}</code></p>`,
+      403
+    );
+  } catch (err) {
+    console.error("Handler error:", err);
+    return serverError(err?.message || String(err));
+  }
+});
+
+let localHTML = readDomain+targetFileName
+if (whichDefault === 'chrome') {
+    launchChrome(localHTML);
+} else if (whichDefault === 'firefox') {
+    launchFirefox(localHTML);
+} else {
+    console.error(`Default browser detected as "${whichDefault}", but only Chrome/Firefox are supported.`);
+    process.exit(1);
+}
+
+const stagingHTML=`
+<!doctype html>
+<meta charset="utf-8" />
+<title>new – diff – old</title>
+<style>
+  :root {
+    color-scheme: light dark;
+  }
+  body {
+    margin: 0;
+    font:
+      14px/1.4 system-ui,
+      -apple-system,
+      Segoe UI,
+      Roboto,
+      sans-serif;
+  }
+  header {
+    padding: 0.6rem 0.8rem;
+    border-bottom: 1px solid #ddd;
+  }
+  code {
+    padding: 0.1rem 0.3rem;
+    border-radius: 0.3rem;
+    background: #f2f2f2;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr;
+    gap: 0.6rem;
+    padding: 0.6rem;
+  }
+  section {
+    min-width: 0;
+  }
+  h2 {
+    margin: 0 0 0.4rem 0;
+    font-size: 0.9rem;
+    font-weight: 600;
+    opacity: 0.8;
+  }
+  pre {
+    margin: 0;
+    padding: 0.6rem;
+    border: 1px solid #ddd;
+    border-radius: 0.5rem;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font:
+      12px/1.35 ui-monospace,
+      SFMono-Regular,
+      Menlo,
+      Consolas,
+      "Liberation Mono",
+      monospace;
+  }
+  /* diff coloring */
+  .add {
+    background: #e6ffed;
+  }
+  .del {
+    background: #ffeef0;
+  }
+  .ctx {
+    opacity: 0.8;
+  }
+  .muted {
+    opacity: 0.7;
+  }
+</style>
+<header>
+  Comparing <code id="path">/</code> on
+  <span class="muted">example-update.com</span> vs
+  <span class="muted">example-read.com</span>
+</header>
+<main class="grid">
+  <form id="yes">
+    <section>
+      <button>Use new</button>
+      <h2>new</h2>
+      <pre id="new">Loading…</pre>
+    </section>
+  </form>
+  <section>
+    <h2>diff</h2>
+    <pre id="diff">Waiting…</pre>
+  </section>
+
+  <form id="no">
+    <button>Use old</button>
+    <section>
+      <h2>old</h2>
+      <pre id="old">Loading…</pre>
+    </section>
+  </form>
+</main>
+<script>
+  (function () {
+    document.getElementById("path").textContent = location.pathname;
+
+    let OLD_URL = "http://local-html" + location.pathname;
+    let NEW_URL = "http://local-new" + location.pathname + location.search;
+    let $ = document.querySelector.bind(document);
+    const elNew = $("#new");
+    const elOld = $("#old");
+    const elDiff = $("#diff");
+    $("#no").onsubmit = (e) => {
+        e.preventDefault();
+        const main = $("main");
+        main.innerText = "Request denied - Browser will close in 5 seconds";
+
+        // Create cancel button
+        const cancelBtn = document.createElement("button");
+        cancelBtn.innerText = "Cancel";
+        cancelBtn.type = "button";
+        main.appendChild(cancelBtn);
+
+        // Start timeout
+        const timeoutId = setTimeout(() => {
+            // any non token req closes the browser
+            fetch("/no",{method:"POST",data:""})
+        }, 5000);
+
+        // Cancel button click clears the timeout
+        cancelBtn.onclick = () => {
+            clearTimeout(timeoutId);
+            location.reload()
+        };
+    };
+    $("#yes").onsubmit = async (e) =>{
+        $("main").innerText = "Request Accepted! - Sending....";
+        await fetch(location, {method:"POST", data:""})
+        if (!res.ok) $("main").innerText = res.status +" " + res.statusText
+        $("main").innerText = "Request Accepted! - You can close this page. " + await res.text();
+    }
+
+    Promise.allSettled([fetchText(NEW_URL), fetchText(OLD_URL)]).then(
+      ([n, o]) => {
+        const newText =
+          n.status === "fulfilled" ? n.value : "ERROR: " + n.reason;
+        const oldText =
+          o.status === "fulfilled" ? o.value : "ERROR: " + o.reason;
+
+        elNew.textContent = newText;
+        elOld.textContent = oldText;
+
+        renderDiff(oldText, newText, elDiff);
+      },
+    );
+
+    async function fetchText(url) {
+      const res = await fetch(url, {
+        mode: "cors",
+        credentials: "omit",
+        cache: "no-store",
+      });
+      if (!res.ok) throw res.status + " " + res.statusText + " (" + url + ")";
+      const text = await res.text();
+      // Pretty-print JSON if detected
+      const ct = res.headers.get("content-type") || "";
+      if (ct.includes("application/json")) {
+        try {
+          return JSON.stringify(JSON.parse(text), null, 2);
+        } catch {}
+      }
+      return text;
+    }
+
+    // Minimal line-based diff (LCS) → unified-like output with + / - / space
+    function renderDiff(oldStr, newStr, container) {
+      const A = String(oldStr).split(/\\r?\\n/); // this has extra back-slash for being quoted as a js variable inside local-html
+      const B = String(newStr).split(/\\r?\\n/);
+      const n = A.length,
+        m = B.length;
+      const dp = Array(n + 1)
+        .fill(0)
+        .map(() => Array(m + 1).fill(0));
+      for (let i = n - 1; i >= 0; --i) {
+        for (let j = m - 1; j >= 0; --j) {
+          dp[i][j] =
+            A[i] === B[j]
+              ? dp[i + 1][j + 1] + 1
+              : Math.max(dp[i + 1][j], dp[i][j + 1]);
+        }
+      }
+      let i = 0,
+        j = 0;
+      const lines = [];
+      while (i < n && j < m) {
+        if (A[i] === B[j]) {
+          lines.push([" ", A[i]]);
+          i++;
+          j++;
+        } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+          lines.push(["-", A[i]]);
+          i++;
+        } else {
+          lines.push(["+", B[j]]);
+          j++;
+        }
+      }
+      while (i < n) lines.push(["-", A[i++]]);
+      while (j < m) lines.push(["+", B[j++]]);
+
+      // Render with basic coloring
+      container.textContent = "";
+      for (const [tag, text] of lines) {
+        const span = document.createElement("span");
+        span.className = tag === "+" ? "add" : tag === "-" ? "del" : "ctx";
+        span.textContent = tag + text + "\\n"; // extra back-slash for saving as js variable
+        container.appendChild(span);
+      }
+    }
+  })();
+</script>
+`
